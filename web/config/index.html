@@ -141,8 +141,10 @@
         <select id="bgSource">
           <option value="nightscout">Nightscout</option>
           <option value="ipumpmini" id="bgSourceIpump">iPump-mini (local, this iPhone)</option>
+          <option value="plugin" id="bgSourcePlugin" hidden>CGM plugin (Pebble app 2.0+)</option>
         </select>
       </label>
+      <p class="hint" id="pluginHint" hidden>Reads health/glucose from an installed Pebble plugin, e.g. the CGM plugin from the Pebble store. Set up Nightscout or iPump-mini once in the plugin; every plugin-ready watch face then shows your glucose.</p>
       <div id="ompFields" hidden>
         <label><span id="ompUrlLabel">iPump-mini server</span> <input type="url" id="ompUrl" placeholder="http://127.0.0.1:17580"></label>
         <label><input type="checkbox" id="ompFallback"> <span id="ompFallbackLabel">Nightscout as fallback</span></label>

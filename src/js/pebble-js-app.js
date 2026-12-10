@@ -341,6 +341,7 @@ var keys = require('message_keys');
   // Nightscout (default) or iPump-mini (local iPhone app, wake schedule, optional
   // Nightscout fallback). Same logic as CasioCGM and 91 Dub CGM.
   function isIpumpMini() { return config.bgSource === 'ipumpmini'; }
+  function isPlugin() { return config.bgSource === 'plugin'; }
   function hasCgmRow() { return config.rows && config.rows.some(function(r){ return r.type === 5; }); }
 
   // AppMessage queue (pebble-cgm): reading, status and wake schedule used to be sent back
@@ -352,7 +353,7 @@ var keys = require('message_keys');
     name: 'supercgm',
     settings: function() {
       return {
-        source: isIpumpMini() ? 'ipumpmini' : 'nightscout',
+        source: isPlugin() ? 'plugin' : isIpumpMini() ? 'ipumpmini' : 'nightscout',
         nsUrl: config.bgUrl, nsToken: config.authToken,
         ompUrl: config.ompUrl || 'http://127.0.0.1:17580', ompFallback: !!config.ompFallback,
         sensorMin: Math.max(1, parseInt(config.bgFetchIntervalMin || 5, 10)),
@@ -393,7 +394,7 @@ var keys = require('message_keys');
   });
 
   function scheduleBG() {
-    if (!hasCgmRow() || (!config.bgUrl && !isIpumpMini())) { cgm.stop(); return; }
+    if (!hasCgmRow() || (!config.bgUrl && !isIpumpMini() && !isPlugin())) { cgm.stop(); return; }
     cgm.start();
   }
 
@@ -499,7 +500,8 @@ var keys = require('message_keys');
       '&profile=' + encodeURIComponent(profile) +
       '&sw=' + screenW +
       '&sh=' + screenH +
-      '&lang=' + lang;
+      '&lang=' + lang +
+      '&plugins=1';   // offers the CGM plugin source (2.9+)
     // current config in the fragment: shown on the (GitHub Pages) config page
     // regardless of its origin; fragments are not sent to the web server
     try {

@@ -15,6 +15,10 @@
  *     intervals, until a response brings the new schedule.
  *     Optional fallback: the Nightscout settings, used only after a missed wake window,
  *     at most every 4.5 min. After 15 min without any value: status NO_APP.
+ *   plugin: any installed Pebble plugin serving health/glucose (e.g. the CGM plugin in
+ *     plugin/, Pebble app >= 2.0). Pebble.subscribeToSource; the phone app polls the plugin
+ *     and pushes new readings. Needs manifestVersion 2 (SDK >= 4.44). Optional pluginUuid
+ *     pins one plugin; without it the user's preferred one is used.
  *
  * Robustness
  *   - At most one request in flight; a request from the watch while one is pending is
@@ -29,10 +33,11 @@
  *   var cgm = require('./cgm')({
  *     name: 'casiocgm',                       // log prefix and localStorage namespace
  *     settings: function() { return {source, nsUrl, nsToken, ompUrl, ompFallback,
- *                                     sensorMin, sync, manualMin}; },
+ *                                     sensorMin, sync, manualMin, pluginUuid}; },
  *     onReading: function(r) {},   // r: sgvMgdl, deltaMgdl (NaN if unknown), direction,
  *                                  //    tsSec, nowSec, ageMin, stale, fallback
  *     onStatus: function(code) {}, // 'NO_URL' | 'NO_DATA' | 'NO_CONN' | 'NO_APP'
+ *                                  // (plugin: no plugin installed = NO_URL)
  *     onWakeSchedule: function(nextSec, intervalSec) {}   // optional
  *   });
  *   cgm.start();      // (re)start after ready / config change
@@ -43,13 +48,14 @@
  *                                                             // message with the same key
  */
 var SEARCH_STEP_MS = 15000;   // < the 25 s wake window: a search cannot step over it
+var PLUGIN_SOURCE = { category: 'health', item: 'glucose' };
 
 function createCgm(opts) {
   var LOG = '[' + opts.name + '] ';
   var LAG_KEY = opts.name + '_upload_lag';
   var SYNC_KEY = opts.name + '_ompsync';
   var timer = null;
-  var connFailSince = 0, lastFallbackTry = 0, lastFallbackOk = 0;
+  var connFailSince = 0, lastFallbackTry = 0, lastFallbackOk = 0, lastFailAt = 0, failCount = 0;
   var lagSec = 0, lastSeenTsSec = 0, prevFetchNow = 0, prevMissed = false;
   var ompSync = null;   // {next: ms, interval: ms, window: ms} in phone time
   var inflight = null;  // {id, started, fallback} of the pending request
@@ -59,13 +65,14 @@ function createCgm(opts) {
 
   function s() { return opts.settings(); }
   function isOmp() { return s().source === 'ipumpmini'; }
+  function isPlugin() { return s().source === 'plugin'; }
   function hasFallback() { var c = s(); return isOmp() && c.ompFallback && c.nsUrl && c.nsUrl.length > 4; }
 
   function clearTimer() { if (timer) { clearTimeout(timer); timer = null; } }
   function schedule(ms, why) {
     clearTimer();
     console.log(LOG + 'next fetch in ' + Math.round(ms / 1000) + ' s (' + why + ')');
-    timer = setTimeout(function () { fetch(false); }, ms);
+    timer = setTimeout(startSource, ms);
   }
 
   // ── Nightscout: learned upload lag (see casiocgm v2.3 / supercgm v2.5) ─────
@@ -145,7 +152,14 @@ function createCgm(opts) {
   function failed(fallback, started) {
     var now = Date.now();
     if (started && started < lastOkStarted) return;   // a newer request already succeeded
+    // Time without any attempt (watch disconnected, phone app or JS suspended) is no evidence
+    // that iPump-mini is gone: after a gap longer than one wake interval start counting anew.
+    // Before, the first (normal) miss after such a gap showed NO_APP and cleared the value.
+    if (connFailSince && now - lastFailAt > ((ompSync && ompSync.interval) || 300000) + 150000) {
+      connFailSince = 0; failCount = 0;
+    }
     if (!connFailSince) connFailSince = now;
+    lastFailAt = now; failCount++;
     if (!isOmp()) {
       opts.onStatus('NO_CONN');
       planNightscout(null);
@@ -167,7 +181,7 @@ function createCgm(opts) {
       fetch(true);
       return;
     }
-    if (now - connFailSince > 15 * 60000 && now - lastFallbackOk > 15 * 60000) opts.onStatus('NO_APP');
+    if (now - connFailSince > 15 * 60000 && failCount >= 3 && now - lastFallbackOk > 15 * 60000) opts.onStatus('NO_APP');
     if (!planOmp()) schedule(5000, 'iPump-mini, no schedule yet');
   }
 
@@ -244,7 +258,7 @@ function createCgm(opts) {
         var tsSec = ts || nowSec;
         var sensorSec = Math.max(1, c.sensorMin || 5) * 60;
         if (fallback) lastFallbackOk = Date.now();
-        else { connFailSince = 0; lastOkStarted = started; searchUntil = 0; }
+        else { connFailSince = 0; failCount = 0; lastOkStarted = started; searchUntil = 0; }
         opts.onReading({
           sgvMgdl: sgv,
           deltaMgdl: parseDeltaMgdl(bg.bgdelta),
@@ -269,15 +283,86 @@ function createCgm(opts) {
     try { req.send(); } catch (e) { if (finish()) { console.log(LOG + 'send error ' + e); failed(fallback, started); } }
   }
 
+  // ── Plugin source (health/glucose) ─────────────────────────────────────────
+  var sub = null, pluginDataAt = 0, pluginSubAt = 0;
+  function shape(p, name, kind) { return p[name] && p[name][kind]; }
+  function onPluginData(envelope) {
+    var inst = envelope && envelope.instances && envelope.instances[0];
+    var p = (inst && inst.properties) || {};
+    var status = (shape(p, 'status', 'shortText') || {}).text || 'OK';
+    var g = shape(p, 'glucose', 'numericValue');
+    pluginDataAt = Date.now();
+    if (!g || !(g.value > 0)) {
+      opts.onStatus(status === 'NO_APP' || status === 'NO_URL' || status === 'NO_DATA' ? status : 'NO_CONN');
+      return;
+    }
+    var mgdl = String(g.unit || '').toLowerCase().indexOf('mmol') >= 0 ? g.value * 18 : g.value;
+    var d = shape(p, 'delta', 'numericValue'), ts = shape(p, 'time', 'timestamp');
+    var nowSec = Math.floor(Date.now() / 1000), tsSec = ts && ts.value > 0 ? Math.floor(ts.value) : nowSec;
+    if (tsSec > 1000000000000) tsSec = Math.floor(tsSec / 1000);
+    var sensorSec = Math.max(1, s().sensorMin || 5) * 60;
+    opts.onReading({
+      sgvMgdl: Math.round(mgdl),
+      deltaMgdl: d && isFinite(d.value) ? d.value : NaN,
+      direction: (shape(p, 'trend', 'longText') || shape(p, 'trend', 'shortText') || {}).text || '',
+      tsSec: tsSec,
+      nowSec: nowSec,
+      ageMin: Math.max(0, Math.floor((nowSec - tsSec) / 60)),
+      stale: nowSec - tsSec > sensorSec * 2,
+      fallback: !!(shape(p, 'fallback', 'boolean') || {}).value
+    });
+  }
+  function unsubscribe() {
+    if (sub) { try { sub.unsubscribe(); } catch (e) {} sub = null; }
+  }
+  function subscribe() {
+    unsubscribe();
+    clearTimer();
+    pluginSubAt = Date.now();
+    if (typeof Pebble.subscribeToSource !== 'function') {   // Pebble app < 2.0
+      console.log(LOG + 'plugins not supported by this Pebble app');
+      opts.onStatus('NO_URL');
+      return;
+    }
+    var c = s();
+    var req = {
+      category: PLUGIN_SOURCE.category, item: PLUGIN_SOURCE.item,
+      properties: ['glucose', 'delta', 'trend', 'time', 'status', 'fallback'],
+      onData: onPluginData,
+      onError: function (err) {
+        var code = (err && err.code) || 'UNKNOWN';
+        console.log(LOG + 'plugin ' + code + (err && err.message ? ': ' + err.message : ''));
+        // Not installed (yet): try again later; a config change or restart retries at once.
+        if (code === 'PLUGIN_UNAVAILABLE') { opts.onStatus('NO_URL'); schedule(5 * 60000, 'plugin missing'); }
+        else if (!pluginDataAt || Date.now() - pluginDataAt > 15 * 60000) opts.onStatus('NO_CONN');
+      }
+    };
+    if (c.pluginUuid) req.plugin = c.pluginUuid;
+    try { sub = Pebble.subscribeToSource(req); }
+    catch (e) { console.log(LOG + 'subscribe failed ' + e); opts.onStatus('NO_URL'); }
+  }
+
+  function startSource() {
+    if (isPlugin()) { subscribe(); return; }
+    unsubscribe();
+    fetch(false);
+  }
+
   return {
     start: function () {
       clearTimer();
       inflight = null;   // settings may have changed: do not wait for an old request
+      connFailSince = 0; failCount = 0;   // (re)started: count misses from now on
       if (isOmp()) sendStoredSchedule();
-      fetch(false);
+      if (isPlugin()) pluginDataAt = 0;
+      startSource();
     },
-    fetchNow: function () { fetch(false, true); },   // skipped while a request is pending
-    stop: clearTimer
+    fetchNow: function () {
+      // Plugin: the phone app pushes readings; resubscribe only if they stopped (watchdog).
+      if (isPlugin()) { if (Date.now() - Math.max(pluginDataAt, pluginSubAt) > 6 * 60000) subscribe(); return; }
+      fetch(false, true);   // skipped while a request is pending
+    },
+    stop: function () { clearTimer(); unsubscribe(); }
   };
 }
 

@@ -28,6 +28,8 @@
       bgUrlLabel: 'Nightscout URL',
       bgSourceLabel: 'Data source',
       bgSourceIpump: 'iPump-mini (local, this iPhone)',
+      bgSourcePlugin: 'CGM plugin (Pebble app 2.0+)',
+      pluginHint: 'Reads health/glucose from an installed Pebble plugin, e.g. the CGM plugin from the Pebble store. Set up Nightscout or iPump-mini once in the plugin; every plugin-ready watch face then shows your glucose.',
       ompUrlLabel: 'iPump-mini server',
       ompFallbackLabel: 'Nightscout as fallback',
       ompHint: 'iPump-mini reads a MiniMed 780G directly on the iPhone, no internet needed. The fallback is only used when the app is unreachable (at most every 5 min).',
@@ -118,6 +120,8 @@
       bgUrlLabel: 'Nightscout-URL',
       bgSourceLabel: 'Datenquelle',
       bgSourceIpump: 'iPump-mini (lokal, dieses iPhone)',
+      bgSourcePlugin: 'CGM-Plugin (Pebble-App 2.0+)',
+      pluginHint: 'Liest health/glucose aus einem installierten Pebble-Plugin, z. B. dem CGM-Plugin aus dem Pebble-Store. Nightscout oder iPump-mini einmal im Plugin einrichten – dann zeigt jedes Plugin-fähige Watchface deinen Wert.',
       ompUrlLabel: 'iPump-mini-Server',
       ompFallbackLabel: 'Nightscout als Fallback',
       ompHint: 'iPump-mini liest eine MiniMed 780G direkt auf dem iPhone aus, ohne Internet. Der Fallback wird nur genutzt, wenn die App nicht erreichbar ist (höchstens alle 5 min).',
@@ -337,7 +341,8 @@
         lang: p.get('lang') || '',
         profile: (p.get('profile') || '').toLowerCase(),
         sw: parseInt(p.get('sw') || '0', 10) || 0,
-        sh: parseInt(p.get('sh') || '0', 10) || 0
+        sh: parseInt(p.get('sh') || '0', 10) || 0,
+        plugins: (p.get('plugins') === '1')
       };
     } catch(e) { return { rows:5, bw:false, pebble2:false, platform:'', lang:'', profile:'', sw:0, sh:0 }; }
   }
@@ -492,6 +497,8 @@
     setText('bgUrlLabel', txt('bgUrlLabel'));
     setText('bgSourceLabel', txt('bgSourceLabel'));
     setText('bgSourceIpump', txt('bgSourceIpump'));
+    setText('bgSourcePlugin', txt('bgSourcePlugin'));
+    setText('pluginHint', txt('pluginHint'));
     setText('ompUrlLabel', txt('ompUrlLabel'));
     setText('ompFallbackLabel', txt('ompFallbackLabel'));
     setText('ompHint', txt('ompHint'));
@@ -1540,7 +1547,8 @@
       document.querySelector('input[name="tempunit"][value="'+(cfg.tempUnit||'C')+'"]').checked = true;
       byId('weatherInt').value = cfg.weatherIntervalMin || 30;
       byId('bgUrl').value = cfg.bgUrl || '';
-      byId('bgSource').value = cfg.bgSource === 'ipumpmini' ? 'ipumpmini' : 'nightscout';
+      byId('bgSource').value = cfg.bgSource === 'ipumpmini' ? 'ipumpmini' :
+                               (cfg.bgSource === 'plugin' && params.plugins) ? 'plugin' : 'nightscout';
       byId('ompUrl').value = cfg.ompUrl || 'http://127.0.0.1:17580';
       byId('ompFallback').checked = !!cfg.ompFallback;
       updateSourceFields();
@@ -1714,8 +1722,12 @@
 // Data source: iPump-mini fields, Nightscout fields only for Nightscout or the fallback
 function updateSourceFields() {
   var omp = document.getElementById('bgSource').value === 'ipumpmini';
+  var plugin = document.getElementById('bgSource').value === 'plugin';
+  // The plugin source exists from 2.9 on (the app passes plugins=1); older versions never see it.
+  document.getElementById('bgSourcePlugin').hidden = !/[?&]plugins=1/.test(location.search);
+  document.getElementById('pluginHint').hidden = !plugin;
   document.getElementById('ompFields').hidden = !omp;
-  document.getElementById('nsFields').hidden = omp && !document.getElementById('ompFallback').checked;
+  document.getElementById('nsFields').hidden = plugin || (omp && !document.getElementById('ompFallback').checked);
 }
 document.addEventListener('DOMContentLoaded', function() {
   ['bgSource', 'ompFallback'].forEach(function(id) {
