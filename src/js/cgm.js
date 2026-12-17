@@ -3,8 +3,10 @@
  * (CasioCGM, Nightscout-supercgm, 91 Dub CGM). Keep the copies identical.
  *
  * Sources
- *   nightscout (default): GET <nsUrl>/pebble[?token=…], planned after the reading's
- *     timestamp with a learned upload lag (battery).
+ *   nightscout (default): GET <nsUrl>/pebble?units=mg[&token=…], planned after the
+ *     reading's timestamp with a learned upload lag (battery). Also a Nightscout-compatible
+ *     server on the phone (Juggluco, xDrip+: 127.0.0.1:17580; URLs without a scheme get
+ *     http:// for local hosts, https:// otherwise).
  *   ipumpmini: the local, Nightscout-compatible server of the iPump-mini iPhone app
  *     (http://127.0.0.1:17580). In the background iOS runs the app only for ~25 s after
  *     each pump update (every 5 min); /pebble reports that schedule in `ompSync`.
@@ -49,6 +51,48 @@
  */
 var SEARCH_STEP_MS = 15000;   // < the 25 s wake window: a search cannot step over it
 var PLUGIN_SOURCE = { category: 'health', item: 'glucose' };
+
+/**
+ * True for hosts the Pebble app counts as local network (localhost, private and link-local
+ * addresses, .local/.home.arpa/.internal) – same rules as its PluginNetworkPolicy.
+ */
+function isLocalHost(host) {
+  host = String(host || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) return false;
+  if (host === 'localhost' || /\.(localhost|local|home\.arpa|internal)$/.test(host)) return true;
+  if (host.indexOf(':') >= 0) {
+    var v4 = /::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
+    if (v4) return isLocalHost(v4[1]);
+    return host === '::1' || host === '::' || /^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host);
+  }
+  var b = host.split('.').map(Number);
+  if (b.length !== 4 || b.some(function (x) { return !(x >= 0 && x <= 255); })) return false;
+  return b[0] === 10 || b[0] === 127 || b[0] === 0 || (b[0] === 192 && b[1] === 168) ||
+         (b[0] === 172 && b[1] >= 16 && b[1] <= 31) || (b[0] === 169 && b[1] === 254) ||
+         (b[0] === 100 && b[1] >= 64 && b[1] <= 127);
+}
+
+/**
+ * <base>/pebble?units=mg[&token=…], or null without a usable URL. Without a scheme:
+ * http:// for a local server (Juggluco, xDrip+, iPump-mini serve plain HTTP on
+ * 127.0.0.1:17580), https:// otherwise. A pasted API path (/api/v1/…, /sgv.json) is cut
+ * back to the base. units=mg: Juggluco and Nightscout then send mg/dL.
+ */
+function pebbleUrl(base, token) {
+  var url = String(base || '').trim();
+  if (url.length < 4) return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
+    var host = url.replace(/^\/\//, '').split(/[\/?#]/)[0].replace(/:\d+$/, '');
+    url = (isLocalHost(host) ? 'http://' : 'https://') + url.replace(/^\/\//, '');
+  }
+  url = url.replace(/#.*$/, '');
+  var q = url.indexOf('?'), query = q >= 0 ? url.slice(q + 1) : '';
+  url = (q >= 0 ? url.slice(0, q) : url).replace(/\/(api\/v\d+\/.*|sgv\.json|pebble\/?)$/i, '').replace(/\/+$/, '') + '/pebble';
+  var params = query ? query.split('&').filter(Boolean) : [];
+  if (!params.some(function (p) { return /^units=/i.test(p); })) params.unshift('units=mg');
+  if (token && !params.some(function (p) { return /^token=/i.test(p); })) params.push('token=' + encodeURIComponent(token));
+  return url + '?' + params.join('&');
+}
 
 function createCgm(opts) {
   var LOG = '[' + opts.name + '] ';
@@ -191,10 +235,12 @@ function createCgm(opts) {
     if (!isFinite(f) || f <= 0) return NaN;
     return f < 40 ? Math.round(f * 18) : Math.round(f);   // auto-detect mmol
   }
-  function parseDeltaMgdl(raw) {
+  // The delta is in the reading's unit: mg/dL with an mg/dL reading (Juggluco sends "1.00",
+  // Nightscout "2.5"), mmol/L only with an mmol/L reading (xDrip+ "0.1").
+  function parseDeltaMgdl(raw, sgvRaw) {
     var f = parseFloat(raw);
     if (!isFinite(f)) return NaN;
-    return (Math.abs(f) < 30 && String(raw).indexOf('.') >= 0) ? f * 18 : f;
+    return parseFloat(sgvRaw) < 40 ? Math.round(f * 18 * 10) / 10 : f;
   }
 
   // ── Fetch ──────────────────────────────────────────────────────────────────
@@ -213,13 +259,8 @@ function createCgm(opts) {
     var id = ++reqSeq;
     inflight = { id: id, started: started, fallback: !!fallback };
     function release() { if (inflight && inflight.id === id) inflight = null; }
-    var url = omp ? (c.ompUrl || 'http://127.0.0.1:17580') : c.nsUrl;
-    if (!url || url.length < 4) { release(); opts.onStatus('NO_URL'); planNightscout(null); return; }
-    url = url.replace(/\/$/, '');
-    var apiUrl = url.indexOf('/pebble') >= 0 ? url : url + '/pebble';
-    if (!omp && c.nsToken && apiUrl.indexOf('token=') < 0) {
-      apiUrl += (apiUrl.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(c.nsToken);
-    }
+    var apiUrl = pebbleUrl(omp ? (c.ompUrl || 'http://127.0.0.1:17580') : c.nsUrl, omp ? '' : c.nsToken);
+    if (!apiUrl) { release(); opts.onStatus('NO_URL'); planNightscout(null); return; }
     if (fallback) console.log(LOG + 'fallback: Nightscout');
     var req = new XMLHttpRequest();
     req.open('GET', apiUrl, true);
@@ -261,7 +302,7 @@ function createCgm(opts) {
         else { connFailSince = 0; failCount = 0; lastOkStarted = started; searchUntil = 0; }
         opts.onReading({
           sgvMgdl: sgv,
-          deltaMgdl: parseDeltaMgdl(bg.bgdelta),
+          deltaMgdl: parseDeltaMgdl(bg.bgdelta, bg.sgv || bg.glucose || bg.value),
           direction: String(bg.direction || bg.trend || ''),
           tsSec: tsSec,
           nowSec: nowSec,
@@ -443,3 +484,5 @@ function createOutbox(name) {
 
 module.exports = createCgm;
 module.exports.outbox = createOutbox;
+module.exports.pebbleUrl = pebbleUrl;
+module.exports.isLocalHost = isLocalHost;

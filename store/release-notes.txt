@@ -1,1 +1,1 @@
-Reliability fix: the watch no longer stops updating and stays in sync with the iPump-mini rhythm (message queue with timeout, re-learns a shifted wake schedule, retries lost requests). Shared CGM logic pebble-cgm 1.1.0.
+New: the free CGM plugin as data source – install "CGM" from the Pebble store and pick "CGM plugin" in the settings. Also works with Nightscout-compatible servers on your phone such as Juggluco or xDrip+ (127.0.0.1:17580). Fixed the glucose delta from Juggluco.
