@@ -359,6 +359,8 @@ function createCgm(opts) {
     var p = (inst && inst.properties) || {};
     var status = (shape(p, 'status', 'shortText') || {}).text || 'OK';
     var g = shape(p, 'glucose', 'numericValue');
+    console.log(LOG + 'plugin data: ' + status + (g ? ' ' + g.value : '') +
+                (pluginDataAt ? ', ' + Math.round((Date.now() - pluginDataAt) / 1000) + ' s after the last' : ', first'));
     pluginDataAt = Date.now();
     learnPluginWake(p);
     if (!g || !(g.value > 0)) {
@@ -391,6 +393,7 @@ function createCgm(opts) {
     unsubscribe();
     clearTimer();
     pluginSubAt = Date.now();
+    console.log(LOG + 'subscribe ' + PLUGIN_SOURCES[alt].category + '/' + PLUGIN_SOURCES[alt].item);
     if (typeof Pebble.subscribeToSource !== 'function') {   // Pebble app < 2.0
       console.log(LOG + 'plugins not supported by this Pebble app');
       opts.onStatus('NO_URL');
@@ -435,6 +438,8 @@ function createCgm(opts) {
       // At an iPump-mini wake a new subscription makes the phone app run the plugin at once.
       if (isPlugin()) {
         var now = Date.now(), awake = pluginWake && now >= pluginWake - 2000 && now - pluginSubAt >= 5000;
+        console.log(LOG + 'watch asks: ' + (awake ? 'iPump-mini awake, ask plugin' : pluginWake ? 'wake in ' + Math.round((pluginWake - now) / 1000) + ' s' : 'no wake time') +
+                    ', last data ' + Math.round((now - pluginDataAt) / 1000) + ' s ago');
         if (awake || now - Math.max(pluginDataAt, pluginSubAt) > 6 * 60000) subscribe();
         return;
       }
