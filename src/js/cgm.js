@@ -332,6 +332,26 @@ function createCgm(opts) {
 
   // ── Plugin source (health/glucose) ─────────────────────────────────────────
   var sub = null, pluginDataAt = 0, pluginSubAt = 0;
+  var pluginWake = 0;                  // next iPump-mini wake (ms) if the plugin says so
+  var sentKey = '', sentAt = 0;        // plugins are polled often: repeat the same message only every 4.5 min
+  function pushPlugin(kind, value) {
+    var key = kind + JSON.stringify([value.sgvMgdl, value.deltaMgdl, value.direction, value.tsSec, value.stale, value.fallback, kind === 'status' && value]);
+    if (key === sentKey && Date.now() - sentAt < 270000) return;
+    sentKey = key;
+    sentAt = Date.now();
+    if (kind === 'status') opts.onStatus(value); else opts.onReading(value);
+  }
+  /** The CGM plugin passes on iPump-mini's wake times: ask it right then, from the watch and from here. */
+  function learnPluginWake(p) {
+    var ts = shape(p, 'next_wake', 'timestamp'), every = shape(p, 'next_wake', 'numericValue');
+    var next = ts && ts.value > 0 ? ts.value * 1000 : 0, now = Date.now();
+    if (!next) { pluginWake = 0; return; }
+    if (next > now && next !== pluginWake) {
+      if (opts.onWakeSchedule) opts.onWakeSchedule(Math.round(next / 1000), Math.max(60, Math.round((every && every.value) || 300)));
+      schedule(next - now + 3000, 'iPump-mini wake, plugin');
+    }
+    pluginWake = next;
+  }
   function isMmol(n) { return String((n && n.unit) || '').toLowerCase().indexOf('mmol') >= 0; }
   function shape(p, name, kind) { return p[name] && p[name][kind]; }
   function onPluginData(envelope) {
@@ -340,9 +360,10 @@ function createCgm(opts) {
     var status = (shape(p, 'status', 'shortText') || {}).text || 'OK';
     var g = shape(p, 'glucose', 'numericValue');
     pluginDataAt = Date.now();
+    learnPluginWake(p);
     if (!g || !(g.value > 0)) {
-      opts.onStatus(status === 'NO_APP' || status === 'NO_URL' || status === 'NO_DATA' ? status :
-                    p.reading_time ? 'NO_DATA' : 'NO_CONN');   // reading_time alone: too old
+      pushPlugin('status', status === 'NO_APP' || status === 'NO_URL' || status === 'NO_DATA' ? status :
+                 p.reading_time ? 'NO_DATA' : 'NO_CONN');   // reading_time alone: too old
       return;
     }
     var mgdl = isMmol(g) ? g.value * 18 : g.value;
@@ -351,7 +372,7 @@ function createCgm(opts) {
     var nowSec = Math.floor(Date.now() / 1000), tsSec = ts && ts.value > 0 ? Math.floor(ts.value) : nowSec;
     if (tsSec > 1000000000000) tsSec = Math.floor(tsSec / 1000);
     var sensorSec = Math.max(1, s().sensorMin || 5) * 60;
-    opts.onReading({
+    pushPlugin('reading', {
       sgvMgdl: Math.round(mgdl),
       deltaMgdl: d && isFinite(d.value) ? (isMmol(d) ? d.value * 18 : d.value) : NaN,
       direction: TREND_WORDS[String(trend).toLowerCase()] || trend,
@@ -378,7 +399,7 @@ function createCgm(opts) {
     var c = s();
     var req = {
       category: PLUGIN_SOURCES[alt].category, item: PLUGIN_SOURCES[alt].item,
-      properties: ['glucose', 'delta', 'trend', 'time', 'reading_time', 'status', 'fallback'],
+      properties: ['glucose', 'delta', 'trend', 'time', 'reading_time', 'status', 'fallback', 'next_wake'],
       onData: onPluginData,
       onError: function (err) {
         var code = (err && err.code) || 'UNKNOWN';
@@ -406,12 +427,17 @@ function createCgm(opts) {
       inflight = null;   // settings may have changed: do not wait for an old request
       connFailSince = 0; failCount = 0;   // (re)started: count misses from now on
       if (isOmp()) sendStoredSchedule();
-      if (isPlugin()) pluginDataAt = 0;
+      if (isPlugin()) { pluginDataAt = 0; pluginWake = 0; sentKey = ''; }
       startSource();
     },
     fetchNow: function () {
       // Plugin: the phone app pushes readings; resubscribe only if they stopped (watchdog).
-      if (isPlugin()) { if (Date.now() - Math.max(pluginDataAt, pluginSubAt) > 6 * 60000) subscribe(); return; }
+      // At an iPump-mini wake a new subscription makes the phone app run the plugin at once.
+      if (isPlugin()) {
+        var now = Date.now(), awake = pluginWake && now >= pluginWake - 2000 && now - pluginSubAt >= 5000;
+        if (awake || now - Math.max(pluginDataAt, pluginSubAt) > 6 * 60000) subscribe();
+        return;
+      }
       fetch(false, true);   // skipped while a request is pending
     },
     stop: function () { clearTimer(); unsubscribe(); }
