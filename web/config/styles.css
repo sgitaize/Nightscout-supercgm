@@ -242,3 +242,9 @@ body.profile-round2 .hero { max-width:1240px; grid-template-columns: minmax(360p
   .hero { padding:1rem; }
   h1 { font-size:1.3rem; }
 }
+
+/* Plugin value picker inside a row card */
+.plugin-picker { grid-column: 1 / -1; flex-basis: 100%; }
+.plugin-picker .field { margin-bottom: 10px; }
+.plugin-picker .field label { display: block; font-size: 12px; opacity: .65; margin-bottom: 4px; }
+.plugin-picker .hint { font-size: 11px; opacity: .65; margin: 0; }
