@@ -78,12 +78,12 @@
       rowTypes: {
         0: 'Weather', 1: 'Time', 2: 'Date', 3: 'Weekday', 4: 'Battery',
         5: 'Nightscout BG', 6: 'Steps', 7: 'Heart Rate', 8: 'BG Age (min)',
-        9: 'BG Delta', 10: 'Rain next 3h'
+        9: 'BG Delta', 10: 'Rain next 3h', 11: 'Plugin value …'
       },
       shakeTypes: {
         '-1': 'Off', '0': 'Weather', '1': 'Time', '2': 'Date', '3': 'Weekday', '4': 'Battery',
         '5': 'Nightscout BG', '6': 'Steps', '7': 'Heart Rate', '8': 'BG Age (min)',
-        '9': 'BG Delta', '10': 'Rain next 3h'
+        '9': 'BG Delta', '10': 'Rain next 3h', '11': 'Plugin value …'
       },
       presets: {
         aplite:  { label: 'Pebble Classic / Steel', description: 'B/W only — all text is white. 5 rows.' },
@@ -170,12 +170,12 @@
       rowTypes: {
         0: 'Wetter', 1: 'Uhrzeit', 2: 'Datum', 3: 'Wochentag', 4: 'Batterie',
         5: 'Nightscout BG', 6: 'Schritte', 7: 'Puls', 8: 'BG-Alter (min)',
-        9: 'BG-Delta', 10: 'Regen naechste 3h'
+        9: 'BG-Delta', 10: 'Regen naechste 3h', 11: 'Plugin-Wert …'
       },
       shakeTypes: {
         '-1': 'Aus', '0': 'Wetter', '1': 'Uhrzeit', '2': 'Datum', '3': 'Wochentag', '4': 'Batterie',
         '5': 'Nightscout BG', '6': 'Schritte', '7': 'Puls', '8': 'BG-Alter (min)',
-        '9': 'BG-Delta', '10': 'Regen naechste 3h'
+        '9': 'BG-Delta', '10': 'Regen naechste 3h', '11': 'Plugin-Wert …'
       },
       presets: {
         aplite:  { label: 'Pebble Classic / Steel', description: 'Nur S/W – alle Zeilen werden weiss angezeigt. 5 Zeilen.' },
@@ -358,6 +358,38 @@
   }
   function returnUrl() { return hrefParam('return_to') || 'pebblejs://close#'; }
   if (params.pebble2) params.bw = true;
+
+  // Plugin values (pebble-cgm plugin-fields.js), from 2.11 on: the app passes sources=…
+  var pluginSources = null, pluginPickers = [];
+  if (window.PluginFields && hrefParam('sources') !== null) {
+    try { pluginSources = JSON.parse(hrefParam('sources')); } catch (e) { pluginSources = []; }
+    RowTypes.push({ id: 11, name: 'Plugin value …' });
+    ShakeRowTypes.push({ id: 11, name: 'Plugin value …' });
+  }
+  // One picker below every row and shake row; order = config.pluginFields
+  function buildPluginPickers(specs) {
+    if (!pluginSources) return;
+    pluginPickers = [];
+    forEachNode(document.querySelectorAll('.plugin-picker'), function(el) { el.parentNode.removeChild(el); });
+    ['select.row-type', 'select.shake-row-type'].forEach(function(css) {
+      forEachNode(document.querySelectorAll(css), function(sel) {
+        var line = sel.parentNode;
+        while (!line.classList.contains('rowline')) line = line.parentNode;
+        var box = document.createElement('div');
+        box.className = 'plugin-picker';
+        line.appendChild(box);
+        var picker = PluginFields.create(box, pluginSources, { lang: state.lang });
+        picker.set((specs || [])[pluginPickers.length]);
+        pluginPickers.push({ select: sel, line: line, box: box, picker: picker });
+      });
+    });
+    updatePluginPickers();
+  }
+  function updatePluginPickers() {
+    pluginPickers.forEach(function(p) {
+      p.box.style.display = p.select.value === '11' && p.line.style.display !== 'none' ? '' : 'none';
+    });
+  }
 
   var state = {
     presetId: null,
@@ -682,6 +714,7 @@
       case 8: return toSlots5(' 5MIN');
       case 9: return toSlots5(' +12');
       case 10: return toSlots5('R 40%');
+      case 11: return toSlots5(' PLUG');
       default: return toSlots5('     ');
     }
   }
@@ -865,6 +898,7 @@
   }
 
   function drawGhostPreview() {
+    updatePluginPickers();
     var canvas = byId('ghostPreviewCanvas');
     if (!canvas || !canvas.getContext) return;
     var platform = (state.activePlatform || params.platform || '').toLowerCase();
@@ -1278,12 +1312,14 @@
       setLabelPrefix(labels[1], txt('color'));
     });
     forEachNode(typeSelects, function(sel, idx){
+      var keep = sel.value;
       sel.innerHTML = '';
       RowTypes.forEach(function(rt){
         var o = document.createElement('option');
         o.value = rt.id; o.textContent = rt.name; sel.appendChild(o);
       });
       if (resetValues && idx < params.rows) sel.value = String(state.defaultRows[idx].type);
+      else if (keep) sel.value = keep;
     });
     var colorInputs = form.querySelectorAll('input.row-color');
     var colorFallbacks = form.querySelectorAll('select.row-color-fallback');
@@ -1331,6 +1367,7 @@
     });
     var selects = form.querySelectorAll('select.shake-row-type');
     forEachNode(selects, function(sel, idx){
+      var keep = sel.value;
       sel.innerHTML = '';
       ShakeRowTypes.forEach(function(rt){
         var o = document.createElement('option');
@@ -1342,7 +1379,7 @@
         var def = (state.defaultShakeRows && state.defaultShakeRows[idx] !== undefined)
           ? state.defaultShakeRows[idx] : -1;
         sel.value = String(def);
-      }
+      } else if (keep) sel.value = keep;
     });
   }
 
@@ -1377,7 +1414,7 @@
       var v = (shakeRows && shakeRows[i] !== undefined) ? parseInt(shakeRows[i], 10) : -1;
       if (!isFinite(v)) v = -1;
       if (v < -1) v = -1;
-      if (v > 10) v = 10;
+      if (v > 11) v = 11;
       out.push(v);
     }
     return out;
@@ -1499,6 +1536,7 @@
       previewMode: state.previewMode,
       rows: rows,
       shakeRows: collectShakeRows(),
+      pluginFields: pluginPickers.map(function(p) { return p.picker.get(); }),
       preset: state.presetId,
       vibeOnLow:        byId('vibeOnLow').checked,
       vibeOnHigh:       byId('vibeOnHigh').checked,
@@ -1622,6 +1660,7 @@
         if (colorFallbacks[i]) colorFallbacks[i].value = rows[i].color;
         updateColorMetaForInput(colorInputs[i]);
       }
+      buildPluginPickers(cfg.pluginFields);
     } catch(e) {}
   }
 
@@ -1636,6 +1675,7 @@
     renderPresetGrid();
     rebuildColorPickers();
     updateBgColorUI();
+    buildPluginPickers();
     restoreSaved();
     // Ensure threshold inputs have correct attributes after restore
     setThresholdInputAttr(state.thresholdUnit);
@@ -1709,6 +1749,7 @@
         applyI18nStatic();
         buildRowsForm(false);
         buildShakeRowsForm(false);
+        pluginPickers.forEach(function(p) { p.picker.lang(newLang); });
         renderPresetGrid();
         updatePreviewModeUI();
         drawGhostPreview();

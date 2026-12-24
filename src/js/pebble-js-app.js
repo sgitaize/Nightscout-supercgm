@@ -118,7 +118,7 @@ var keys = require('message_keys');
       var v = (shakeRows && shakeRows[i] !== undefined) ? parseInt(shakeRows[i], 10) : -1;
       if (!isFinite(v)) v = -1;
       if (v < -1) v = -1;
-      if (v > 10) v = 10;
+      if (v > 11) v = 11;
       out.push(v);
     }
     return out;
@@ -393,6 +393,27 @@ var keys = require('message_keys');
     }
   });
 
+  // Plugin values in the rows (pebble-cgm js/fields.js): lines 0-4 = rows, 5-9 = shake rows
+  var ROW_PLUGIN = 11;
+  var fields = require('./fields')({
+    name: 'supercgm',
+    permissions: ['Location', 'Calendar', 'ReadMusic', 'ReadGlucose', 'ReadSleepStats', 'ReadHome', 'HomeRead'],
+    send: function(text) { cgmOutbox.send(toKeyed({ 'PLUGIN_FIELDS': text }), 'plugin values', { key: 'fields' }); }
+  });
+
+  function applyFields() {
+    var platform = '';
+    try { platform = Pebble.getActiveWatchInfo().platform || ''; } catch (e) {}
+    var last = platform === 'chalk' ? 3 : platform === 'gabbro' ? 4 : -1;   // round: 3 characters in the outer rows
+    var specs = config.pluginFields || [], list = [];
+    for (var i = 0; i < 10; i++) {
+      var row = i % 5, type = i < 5 ? config.rows[row].type : config.shakeRows[row];
+      var max = last >= 0 && (row === 0 || row === last) ? 3 : 5;
+      list.push(parseInt(type, 10) === ROW_PLUGIN ? { spec: specs[i], max: max, lcd: true } : null);
+    }
+    fields.set(list);
+  }
+
   function scheduleBG() {
     if (!hasCgmRow() || (!config.bgUrl && !isIpumpMini() && !isPlugin())) { cgm.stop(); return; }
     cgm.start();
@@ -449,6 +470,7 @@ var keys = require('message_keys');
     sendConfig();
     scheduleWeather();
     scheduleBG();
+    applyFields();
   });
 
   Pebble.addEventListener('appmessage', function(e) {
@@ -506,7 +528,8 @@ var keys = require('message_keys');
     // regardless of its origin; fragments are not sent to the web server
     try {
       var stored = localStorage.getItem('supercgm_config');
-      if (stored) url += '#config=' + encodeURIComponent(stored);
+      url += '#sources=' + encodeURIComponent(JSON.stringify(fields.catalogue()));
+      if (stored) url += '&config=' + encodeURIComponent(stored);
     } catch (e) {}
     Pebble.openURL(url);
   });
@@ -530,6 +553,7 @@ var keys = require('message_keys');
       sendConfig();
       scheduleWeather();
       scheduleBG();
+      applyFields();
     } catch(err) {
       console.log('config parse error', err);
     }

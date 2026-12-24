@@ -17,7 +17,7 @@
  *     intervals, until a response brings the new schedule.
  *     Optional fallback: the Nightscout settings, used only after a missed wake window,
  *     at most every 4.5 min. After 15 min without any value: status NO_APP.
- *   plugin: any installed Pebble plugin serving health/glucose (e.g. the CGM plugin in
+ *   plugin: any installed Pebble plugin serving health/glucose or glucose/reading (e.g. the CGM plugin in
  *     plugin/, Pebble app >= 2.0). Pebble.subscribeToSource; the phone app polls the plugin
  *     and pushes new readings. Needs manifestVersion 2 (SDK >= 4.44). Optional pluginUuid
  *     pins one plugin; without it the user's preferred one is used.
@@ -50,7 +50,13 @@
  *                                                             // message with the same key
  */
 var SEARCH_STEP_MS = 15000;   // < the 25 s wake window: a search cannot step over it
-var PLUGIN_SOURCE = { category: 'health', item: 'glucose' };
+// health/glucose is the common source; glucose/reading is the one of Pebblescout.
+var PLUGIN_SOURCES = [{ category: 'health', item: 'glucose' }, { category: 'glucose', item: 'reading' }];
+// Trend words of other plugins -> Nightscout direction
+var TREND_WORDS = {
+  'falling very fast': 'DoubleDown', 'falling fast': 'DoubleDown', 'falling': 'SingleDown', 'falling slowly': 'FortyFiveDown',
+  'steady': 'Flat', 'rising slowly': 'FortyFiveUp', 'rising': 'SingleUp', 'rising fast': 'DoubleUp', 'rising very fast': 'DoubleUp'
+};
 
 /**
  * True for hosts the Pebble app counts as local network (localhost, private and link-local
@@ -326,6 +332,7 @@ function createCgm(opts) {
 
   // ── Plugin source (health/glucose) ─────────────────────────────────────────
   var sub = null, pluginDataAt = 0, pluginSubAt = 0;
+  function isMmol(n) { return String((n && n.unit) || '').toLowerCase().indexOf('mmol') >= 0; }
   function shape(p, name, kind) { return p[name] && p[name][kind]; }
   function onPluginData(envelope) {
     var inst = envelope && envelope.instances && envelope.instances[0];
@@ -334,18 +341,20 @@ function createCgm(opts) {
     var g = shape(p, 'glucose', 'numericValue');
     pluginDataAt = Date.now();
     if (!g || !(g.value > 0)) {
-      opts.onStatus(status === 'NO_APP' || status === 'NO_URL' || status === 'NO_DATA' ? status : 'NO_CONN');
+      opts.onStatus(status === 'NO_APP' || status === 'NO_URL' || status === 'NO_DATA' ? status :
+                    p.reading_time ? 'NO_DATA' : 'NO_CONN');   // reading_time alone: too old
       return;
     }
-    var mgdl = String(g.unit || '').toLowerCase().indexOf('mmol') >= 0 ? g.value * 18 : g.value;
-    var d = shape(p, 'delta', 'numericValue'), ts = shape(p, 'time', 'timestamp');
+    var mgdl = isMmol(g) ? g.value * 18 : g.value;
+    var d = shape(p, 'delta', 'numericValue'), ts = shape(p, 'time', 'timestamp') || shape(p, 'reading_time', 'timestamp');
+    var trend = (shape(p, 'trend', 'longText') || shape(p, 'trend', 'shortText') || {}).text || '';
     var nowSec = Math.floor(Date.now() / 1000), tsSec = ts && ts.value > 0 ? Math.floor(ts.value) : nowSec;
     if (tsSec > 1000000000000) tsSec = Math.floor(tsSec / 1000);
     var sensorSec = Math.max(1, s().sensorMin || 5) * 60;
     opts.onReading({
       sgvMgdl: Math.round(mgdl),
-      deltaMgdl: d && isFinite(d.value) ? d.value : NaN,
-      direction: (shape(p, 'trend', 'longText') || shape(p, 'trend', 'shortText') || {}).text || '',
+      deltaMgdl: d && isFinite(d.value) ? (isMmol(d) ? d.value * 18 : d.value) : NaN,
+      direction: TREND_WORDS[String(trend).toLowerCase()] || trend,
       tsSec: tsSec,
       nowSec: nowSec,
       ageMin: Math.max(0, Math.floor((nowSec - tsSec) / 60)),
@@ -356,7 +365,8 @@ function createCgm(opts) {
   function unsubscribe() {
     if (sub) { try { sub.unsubscribe(); } catch (e) {} sub = null; }
   }
-  function subscribe() {
+  function subscribe(alt) {
+    alt = alt || 0;
     unsubscribe();
     clearTimer();
     pluginSubAt = Date.now();
@@ -367,12 +377,13 @@ function createCgm(opts) {
     }
     var c = s();
     var req = {
-      category: PLUGIN_SOURCE.category, item: PLUGIN_SOURCE.item,
-      properties: ['glucose', 'delta', 'trend', 'time', 'status', 'fallback'],
+      category: PLUGIN_SOURCES[alt].category, item: PLUGIN_SOURCES[alt].item,
+      properties: ['glucose', 'delta', 'trend', 'time', 'reading_time', 'status', 'fallback'],
       onData: onPluginData,
       onError: function (err) {
         var code = (err && err.code) || 'UNKNOWN';
         console.log(LOG + 'plugin ' + code + (err && err.message ? ': ' + err.message : ''));
+        if (code === 'PLUGIN_UNAVAILABLE' && alt + 1 < PLUGIN_SOURCES.length) { subscribe(alt + 1); return; }
         // Not installed (yet): try again later; a config change or restart retries at once.
         if (code === 'PLUGIN_UNAVAILABLE') { opts.onStatus('NO_URL'); schedule(5 * 60000, 'plugin missing'); }
         else if (!pluginDataAt || Date.now() - pluginDataAt > 15 * 60000) opts.onStatus('NO_CONN');

@@ -1,5 +1,6 @@
 #include <pebble.h>
 #include "cgm.h"   // shared CGM logic (github.com/sgitaize/pebble-cgm)
+#include "fields.h"
 
 #if defined(PBL_PLATFORM_GABBRO)
 #define ROWS 5
@@ -20,7 +21,8 @@ typedef enum {
   ROW_TYPE_HEART_RATE = 7,
   ROW_TYPE_BG_TIMESTAMP = 8,  /* time of last BG reading */
   ROW_TYPE_BG_DELTA = 9,      /* BG delta from Nightscout (can be +/-) */
-  ROW_TYPE_WEATHER_RAIN3H = 10 /* rain probability for next 3h */
+  ROW_TYPE_WEATHER_RAIN3H = 10, /* rain probability for next 3h */
+  ROW_TYPE_PLUGIN = 11        /* value of a Pebble plugin (fields.h: line row, shake: 5 + row) */
 } RowType;
 
 typedef enum {
@@ -814,6 +816,20 @@ static void draw_all_rows(void) {
         for (size_t k = 0; k < dl; k++) slots[dstart + (int)k] = d[k];
         break;
       }
+      case ROW_TYPE_PLUGIN: {
+        bool shake = s_shake_active && s_shake_row_types[i] >= 0;
+        char p[6];
+        fields_text(shake ? 5 + i : i, p, sizeof(p));
+        // right-aligned; the outer rows of round watches only show slots 1..3
+        int end = 5;
+#if defined(PBL_ROUND)
+        if (i == 0 || i == ROWS - 1) end = 4;
+#endif
+        int pstart = end - (int)strlen(p);
+        if (pstart < 0) pstart = 0;
+        for (int k = 0; p[k] && pstart + k < 5; k++) slots[pstart + k] = p[k];
+        break;
+      }
       case ROW_TYPE_WEATHER_RAIN3H: {
         char r[8];
         if (s_weather_rain3h >= 0) {
@@ -950,6 +966,7 @@ static void inbox_received_callback(DictionaryIterator *iter, void *context) {
     s_bg_source = (int)t->value->int32;
   }
   cgm_wake_handle_inbox(iter, MESSAGE_KEY_CGM_WAKE_NEXT, MESSAGE_KEY_CGM_WAKE_INTERVAL);
+  fields_handle_inbox(iter, MESSAGE_KEY_PLUGIN_FIELDS);
   if (dict_find(iter, MESSAGE_KEY_BG_SGV) && (s_bg_status == BG_STATUS_OK || s_bg_status == BG_STATUS_OLD)) {
     save_last_bg();
   }
@@ -1046,7 +1063,7 @@ static void inbox_received_callback(DictionaryIterator *iter, void *context) {
     if ((t = dict_find(iter, key_shake_type))) {
       int v = t->value->int32;
       if (v < -1) v = -1;
-      if (v > ROW_TYPE_WEATHER_RAIN3H) v = ROW_TYPE_WEATHER_RAIN3H;
+      if (v > ROW_TYPE_PLUGIN) v = ROW_TYPE_PLUGIN;
       s_shake_row_types[i] = (int8_t)v;
       config_changed = true;
     }
