@@ -109,7 +109,7 @@ function createCgm(opts) {
   var lagSec = 0, lastSeenTsSec = 0, prevFetchNow = 0, prevMissed = false;
   var ompSync = null;   // {next: ms, interval: ms, window: ms} in phone time
   var inflight = null;  // {id, started, fallback} of the pending request
-  var reqSeq = 0, lastOkStarted = 0, searchUntil = 0;
+  var reqSeq = 0, lastOkStarted = 0, searchUntil = 0, guessAt = 0;
   try { lagSec = Math.max(0, parseInt(localStorage.getItem(LAG_KEY), 10) || 0); } catch (e) {}
   try { ompSync = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null'); } catch (e) { ompSync = null; }
 
@@ -210,6 +210,12 @@ function createCgm(opts) {
     }
     if (!connFailSince) connFailSince = now;
     lastFailAt = now; failCount++;
+    // iPump-mini, no schedule yet: a made-up wake starts the search of the watch (c/cgm.c), the
+    // only thing that runs while the phone app is suspended. Again after 30 min.
+    if (isOmp() && !(ompSync && ompSync.next) && opts.onWakeSchedule && now - guessAt > 30 * 60000) {
+      guessAt = now;
+      opts.onWakeSchedule(Math.round(now / 1000) + 15, 300);
+    }
     if (!isOmp()) {
       opts.onStatus('NO_CONN');
       planNightscout(null);
@@ -332,7 +338,9 @@ function createCgm(opts) {
 
   // ── Plugin source (health/glucose) ─────────────────────────────────────────
   var sub = null, pluginDataAt = 0, pluginSubAt = 0;
-  var pluginWake = 0;                  // next iPump-mini wake (ms) if the plugin says so
+  var pluginWake = 0, wakeSent = 0;    // next iPump-mini wake (ms) if the plugin says so; last one sent to the watch
+  var pluginAskAt = 0;                 // last request of the watch passed on
+  var rolledAt = 0;                    // last wake time sent, for the rolled forward ones
   var sentKey = '', sentAt = 0;        // plugins are polled often: repeat the same message only every 4.5 min
   function pushPlugin(kind, value) {
     var key = kind + JSON.stringify([value.sgvMgdl, value.deltaMgdl, value.direction, value.tsSec, value.stale, value.fallback, kind === 'status' && value]);
@@ -345,9 +353,20 @@ function createCgm(opts) {
   function learnPluginWake(p) {
     var ts = shape(p, 'next_wake', 'timestamp'), every = shape(p, 'next_wake', 'numericValue');
     var next = ts && ts.value > 0 ? ts.value * 1000 : 0, now = Date.now();
-    if (!next) { pluginWake = 0; return; }
-    if (next > now && next !== pluginWake) {
-      if (opts.onWakeSchedule) opts.onWakeSchedule(Math.round(next / 1000), Math.max(60, Math.round((every && every.value) || 300)));
+    var interval = Math.max(60, Math.round((every && every.value) || 300));
+    if (!next) return;                 // keep the last one: it comes with every reading
+    // iPump-mini gone and the watch (restarted) without a rhythm: pass on the last one, rolled
+    // forward. Seldom, because a schedule ends the search of the watch.
+    if (next <= now && now - next < 24 * 3600000 && now - rolledAt > 15 * 60000) {
+      rolledAt = now;
+      var rolled = next;
+      while (rolled <= now) rolled += interval * 1000;
+      if (opts.onWakeSchedule) opts.onWakeSchedule(Math.round(rolled / 1000), interval);
+    }
+    if (next > now && next !== wakeSent) {
+      wakeSent = next;
+      rolledAt = now;
+      if (opts.onWakeSchedule) opts.onWakeSchedule(Math.round(next / 1000), interval);
       schedule(next - now + 3000, 'iPump-mini wake, plugin');
     }
     pluginWake = next;
@@ -388,11 +407,14 @@ function createCgm(opts) {
   function unsubscribe() {
     if (sub) { try { sub.unsubscribe(); } catch (e) {} sub = null; }
   }
-  function subscribe(alt) {
+  /** `ask`: request of the watch. The marker property tells the CGM plugin to fetch now, once. */
+  function subscribe(alt, ask) {
     alt = alt || 0;
     unsubscribe();
     clearTimer();
     pluginSubAt = Date.now();
+    var wanted = ['glucose', 'delta', 'trend', 'time', 'reading_time', 'status', 'fallback', 'next_wake'];
+    if (ask) wanted.push('ask_' + pluginSubAt);
     console.log(LOG + 'subscribe ' + PLUGIN_SOURCES[alt].category + '/' + PLUGIN_SOURCES[alt].item);
     if (typeof Pebble.subscribeToSource !== 'function') {   // Pebble app < 2.0
       console.log(LOG + 'plugins not supported by this Pebble app');
@@ -402,12 +424,12 @@ function createCgm(opts) {
     var c = s();
     var req = {
       category: PLUGIN_SOURCES[alt].category, item: PLUGIN_SOURCES[alt].item,
-      properties: ['glucose', 'delta', 'trend', 'time', 'reading_time', 'status', 'fallback', 'next_wake'],
+      properties: wanted,
       onData: onPluginData,
       onError: function (err) {
         var code = (err && err.code) || 'UNKNOWN';
         console.log(LOG + 'plugin ' + code + (err && err.message ? ': ' + err.message : ''));
-        if (code === 'PLUGIN_UNAVAILABLE' && alt + 1 < PLUGIN_SOURCES.length) { subscribe(alt + 1); return; }
+        if (code === 'PLUGIN_UNAVAILABLE' && alt + 1 < PLUGIN_SOURCES.length) { subscribe(alt + 1, ask); return; }
         // Not installed (yet): try again later; a config change or restart retries at once.
         if (code === 'PLUGIN_UNAVAILABLE') { opts.onStatus('NO_URL'); schedule(5 * 60000, 'plugin missing'); }
         else if (!pluginDataAt || Date.now() - pluginDataAt > 15 * 60000) opts.onStatus('NO_CONN');
@@ -430,17 +452,21 @@ function createCgm(opts) {
       inflight = null;   // settings may have changed: do not wait for an old request
       connFailSince = 0; failCount = 0;   // (re)started: count misses from now on
       if (isOmp()) sendStoredSchedule();
-      if (isPlugin()) { pluginDataAt = 0; pluginWake = 0; sentKey = ''; }
+      if (isPlugin()) { pluginDataAt = 0; pluginWake = 0; wakeSent = 0; pluginAskAt = 0; rolledAt = 0; sentKey = ''; }
       startSource();
     },
     fetchNow: function () {
-      // Plugin: the phone app pushes readings; resubscribe only if they stopped (watchdog).
-      // At an iPump-mini wake a new subscription makes the phone app run the plugin at once.
+      // Plugin: every request of the watch has to end in a request to the source, as with the
+      // direct sources: it is the only thing that wakes a suspended phone app. A new
+      // subscription makes the app run the plugin at once. Before, requests were dropped while
+      // the plugin's answers were recent and had no wake time – as with NO_APP, so the face
+      // stayed there until it was restarted.
       if (isPlugin()) {
-        var now = Date.now(), awake = pluginWake && now >= pluginWake - 2000 && now - pluginSubAt >= 5000;
-        console.log(LOG + 'watch asks: ' + (awake ? 'iPump-mini awake, ask plugin' : pluginWake ? 'wake in ' + Math.round((pluginWake - now) / 1000) + ' s' : 'no wake time') +
-                    ', last data ' + Math.round((now - pluginDataAt) / 1000) + ' s ago');
-        if (awake || now - Math.max(pluginDataAt, pluginSubAt) > 6 * 60000) subscribe();
+        var now = Date.now();
+        console.log(LOG + 'watch asks, last data ' + Math.round((now - pluginDataAt) / 1000) + ' s ago' +
+                    (pluginWake ? ', wake in ' + Math.round((pluginWake - now) / 1000) + ' s' : ''));
+        sentKey = ''; wakeSent = 0;          // the watch may have missed the last messages
+        if (now - pluginAskAt >= 4000) { pluginAskAt = now; subscribe(0, true); }
         return;
       }
       fetch(false, true);   // skipped while a request is pending
